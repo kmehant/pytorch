@@ -4,6 +4,7 @@ import copy
 import gc
 import inspect
 import os
+import re
 import runpy
 import sys
 import threading
@@ -314,11 +315,43 @@ def _update_param_kwargs(param_kwargs, name, value):
     # Leave param_kwargs as-is when value is None.
 
 
+tol = namedtuple("tol", ["atol", "rtol"])
+
+
+class TestNameMatcher:
+    """Matches test names against exact strings and/or regex patterns."""
+
+    _REGEX_META = re.compile(r"[.+*?^${}|()\[\]\\]")
+
+    def __init__(self, patterns):
+        self._exact = set()
+        self._regexes = []
+        for p in patterns:
+            if self._REGEX_META.search(p):
+                self._regexes.append(re.compile(p))
+            else:
+                self._exact.add(p)
+
+    def matches(self, name):
+        if name in self._exact:
+            return True
+        return any(r.search(name) for r in self._regexes)
+
+
 class DeviceTypeTestBase(TestCase):
     device_type: str = "generic_device_type"
 
     # Flag to disable test suite early due to unrecoverable error such as CUDA error.
     _stop_test_suite = False
+
+    # --- Upstream filtering / dtype / precision attributes ---
+    # Subclasses (e.g. PrivateUse1TestBase derivatives) can override these.
+    # All default to empty so existing behaviour is unchanged.
+    test_whitelist: ClassVar[dict[str, set[str]]] = {}
+    test_blacklist: ClassVar[dict[str, set[str]]] = {}
+    unsupported_dtypes: ClassVar[set[torch.dtype]] = set()
+    device_precision_overrides: ClassVar[dict[torch.dtype, float]] = {}
+    device_tolerance_overrides: ClassVar[dict[torch.dtype, tol]] = {}
 
     # Precision is a thread-local setting since it may be overridden per test
     _tls = threading.local()
@@ -367,6 +400,29 @@ class DeviceTypeTestBase(TestCase):
     def get_all_devices(cls):
         return [cls.get_primary_device()]
 
+    @classmethod
+    def _should_instantiate_test(cls, test_name, generic_cls):
+        """Check whitelist/blacklist to decide if a test should be instantiated."""
+        if not cls.test_whitelist and not cls.test_blacklist:
+            return True
+
+        cls_name = generic_cls.__name__ if generic_cls is not None else ""
+
+        if cls.test_whitelist:
+            matcher = cls.test_whitelist.get(cls_name)
+            if matcher is None:
+                # Class not in whitelist → skip all its tests
+                return False
+            if not matcher.matches(test_name):
+                return False
+
+        if cls.test_blacklist:
+            matcher = cls.test_blacklist.get(cls_name)
+            if matcher is not None and matcher.matches(test_name):
+                return False
+
+        return True
+
     # Returns the dtypes the test has requested.
     # Prefers device-specific dtype specifications over generic ones.
     @classmethod
@@ -378,16 +434,20 @@ class DeviceTypeTestBase(TestCase):
         msg = f"@dtypes is mandatory when using @dtypesIf however '{test.__name__}' didn't specify it"
         assert default_dtypes is not None, msg
 
-        return test.dtypes.get(cls.device_type, default_dtypes)
+        dtypes = test.dtypes.get(cls.device_type, default_dtypes)
+        if cls.unsupported_dtypes and dtypes is not None:
+            dtypes = tuple(d for d in dtypes if d not in cls.unsupported_dtypes)
+        return dtypes
 
     def _get_precision_override(self, test, dtype):
         if not hasattr(test, "precision_overrides"):
-            return self.precision
+            return self.device_precision_overrides.get(dtype, self.precision)
         return test.precision_overrides.get(dtype, self.precision)
 
     def _get_tolerance_override(self, test, dtype):
         if not hasattr(test, "tolerance_overrides"):
-            return self.precision, self.rel_tol
+            default = tol(self.precision, self.rel_tol)
+            return self.device_tolerance_overrides.get(dtype, default)
         return test.tolerance_overrides.get(dtype, tol(self.precision, self.rel_tol))
 
     def _apply_precision_override_for_test(self, test, param_kwargs):
@@ -400,6 +460,9 @@ class DeviceTypeTestBase(TestCase):
     # Creates device-specific tests.
     @classmethod
     def instantiate_test(cls, name, test, *, generic_cls=None):
+        if not cls._should_instantiate_test(name, generic_cls):
+            return
+
         def instantiate_test_helper(
             cls, name, *, test, param_kwargs=None, decorator_fn=lambda _: []
         ):
@@ -1120,6 +1183,9 @@ class ops(_TestParametrizer):
             if self.allowed_dtypes is not None:
                 dtypes = dtypes.intersection(self.allowed_dtypes)
 
+            if device_cls.unsupported_dtypes:
+                dtypes = dtypes.difference(device_cls.unsupported_dtypes)
+
             # Construct the test name; device / dtype parts are handled outside.
             # See [Note: device and dtype suffix placement]
             test_name = op.formatted_name
@@ -1545,7 +1611,6 @@ class precisionOverride:
 #
 # The above example sets atol = 1e-2 and rtol = 1e-3 for torch.float and
 # atol = 1e-4 and rtol = 0 for torch.double.
-tol = namedtuple("tol", ["atol", "rtol"])
 
 
 class toleranceOverride:
